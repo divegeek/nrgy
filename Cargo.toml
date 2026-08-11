@@ -27,6 +27,8 @@ solaredge-modbus = { path = "solaredge-modbus" }
 thiserror = "2"
 toml = "1"
 toml_edit = "0.25"
+tracing = "0.1.44"
+tracing-log = "0.2.0"
 ureq = { version = "3.3.0", features = ["json"] }
 urlencoding = "2"
 

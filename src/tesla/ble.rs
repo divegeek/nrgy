@@ -25,9 +25,10 @@ impl BleBridge {
     where
         F: Fn(Option<RoutableMessage>) + Send + 'static,
     {
-        let addr: SocketAddr = format!("{host}:{port}")
-            .parse()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let addr: SocketAddr =
+            format!("{host}:{port}").parse().map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+            })?;
         let stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(connect_timeout))?;

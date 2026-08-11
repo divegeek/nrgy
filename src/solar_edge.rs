@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use log::error;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -45,8 +46,19 @@ impl PollableMut for SolarEdge {
         Ok(self.power_flow = self.power_flow()?)
     }
 
-    fn poll(&mut self) -> crate::NrgyResult<()> {
-        Ok(self.power_flow = self.power_flow()?)
+    fn poll(&mut self) {
+        self.power_flow = self
+            .power_flow()
+            .or_else(|e| {
+                error!("Error {e} getting SolarEdge data.");
+                // Reset the agent and try again.
+                self.http = ureq::agent();
+                self.power_flow()
+            })
+            .unwrap_or_else(|e| {
+                error!("Error {e} retrying SolarEdge data.");
+                PowerFlow::default()
+            });
     }
 
     fn default_interval(&self) -> Duration {
@@ -71,10 +83,10 @@ impl SolarEdge {
         let mut resp = self.http.get(&url).call()?;
         let flow = resp.body_mut().read_json::<Response>()?.flow;
 
-        let exporting = flow
-            .connections
-            .iter()
-            .any(|c| c.from.eq_ignore_ascii_case("load") && c.to.eq_ignore_ascii_case("grid"));
+        let exporting = flow.connections.iter().any(|c| {
+            c.from.eq_ignore_ascii_case("load")
+                && c.to.eq_ignore_ascii_case("grid")
+        });
 
         let grid_watts = if exporting {
             flow.grid.current_power * 1000.0
@@ -129,13 +141,13 @@ struct Connection {
 
 #[derive(Deserialize)]
 struct Element {
-    #[serde(rename = "currentPower")]
+    #[serde(rename = "currentPower", default)]
     current_power: f64,
 }
 
 #[derive(Deserialize)]
 struct StorageElement {
-    #[serde(rename = "currentPower")]
+    #[serde(rename = "currentPower", default)]
     current_power: f64,
     #[serde(rename = "chargeLevel")]
     charge_level: u8,

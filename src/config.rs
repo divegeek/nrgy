@@ -17,7 +17,7 @@ pub struct PhotonConfig {
     pub port: u16,
 }
 
-#[derive(Deserialize, Debug, Default)]
+#[derive(Deserialize, Debug, Default, Clone)]
 pub struct TeslaConfig {
     pub client_id: String,
     pub client_secret: String,
@@ -41,7 +41,7 @@ pub struct SolarEdgeModbusConfig {
     pub slot: u8,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct OpenEvseConfig {
     pub hostname: String,
     pub username: Option<String>,

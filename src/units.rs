@@ -34,7 +34,8 @@ impl Mul<Watts> for Span {
     type Output = WattHours;
     fn mul(self, watts: Watts) -> Self::Output {
         let round_opts = SpanRound::new().smallest(Unit::Second);
-        let span_secs = self.round(round_opts).expect("Round failed").get_seconds() as f64;
+        let span_secs =
+            self.round(round_opts).expect("Round failed").get_seconds() as f64;
         let watt_hours = (watts.0 as f64 * span_secs / 3600.0) as i32;
         WattHours(watt_hours)
     }
@@ -44,7 +45,8 @@ impl Mul<Span> for Watts {
     type Output = WattHours;
     fn mul(self, span: Span) -> Self::Output {
         let round_opts = SpanRound::new().smallest(Unit::Second);
-        let span_secs = span.round(round_opts).expect("Round failed").get_seconds() as f64;
+        let span_secs =
+            span.round(round_opts).expect("Round failed").get_seconds() as f64;
         let watt_hours = (self.0 as f64 * span_secs / 3600.0) as i32;
         WattHours(watt_hours)
     }

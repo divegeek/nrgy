@@ -176,12 +176,20 @@ impl OpenEvse {
             EvseState::NotConnected => Ok(false),
             _ => {
                 let mut state = self.state;
-                if [EvseState::Unknown, EvseState::Sleeping, EvseState::Disabled].contains(&state) {
+                if [
+                    EvseState::Unknown,
+                    EvseState::Sleeping,
+                    EvseState::Disabled,
+                ]
+                .contains(&state)
+                {
                     // If it was one of the above states, try to wake it up to get the state.
                     self.enable()?;
                     state = self.state()?;
                     match state {
-                        EvseState::Unknown | EvseState::Sleeping => self.sleep()?,
+                        EvseState::Unknown | EvseState::Sleeping => {
+                            self.sleep()?
+                        }
                         EvseState::Disabled => self.disable()?,
                         _ => {}
                     }
@@ -258,10 +266,12 @@ impl OpenEvse {
         trace!("Getting charging current and voltage");
         let data = self.request(&["GG"])?;
         trace!("Got {data:?}");
-        self.charging_current =
-            Self::parse_f64(&data, 0, "amps")?.clamp(0.0, f64::INFINITY) / 1000.0;
-        self.charging_voltage =
-            Self::parse_f64(&data, 1, "volts")?.clamp(0.0, f64::INFINITY) / 1000.0;
+        self.charging_current = Self::parse_f64(&data, 0, "amps")?
+            .clamp(0.0, f64::INFINITY)
+            / 1000.0;
+        self.charging_voltage = Self::parse_f64(&data, 1, "volts")?
+            .clamp(0.0, f64::INFINITY)
+            / 1000.0;
         trace!(
             "Parsed: current: {} voltage: {}",
             self.charging_current, self.charging_voltage
@@ -282,8 +292,9 @@ impl OpenEvse {
     pub fn flags(&mut self) -> EvseResult<EvseFlags> {
         let data = self.request(&["GE"])?;
         let raw = u16::from_str_radix(
-            data.get(1)
-                .ok_or_else(|| EvseError::ParseError("missing flags in GE response".into()))?,
+            data.get(1).ok_or_else(|| {
+                EvseError::ParseError("missing flags in GE response".into())
+            })?,
             16,
         )
         .map_err(|_| EvseError::ParseError("invalid flags".into()))?;
@@ -384,8 +395,9 @@ impl OpenEvse {
         let hour = Self::parse_u8(&data, 3, "hour")? as i8;
         let minute = Self::parse_u8(&data, 4, "minute")? as i8;
         let second = Self::parse_u8(&data, 5, "second")? as i8;
-        DateTime::new(year, month, day, hour, minute, second, 0)
-            .map_err(|e| EvseError::ParseError(format!("invalid datetime: {e}")))
+        DateTime::new(year, month, day, hour, minute, second, 0).map_err(|e| {
+            EvseError::ParseError(format!("invalid datetime: {e}"))
+        })
     }
 
     pub fn set_time(&self, dt: &DateTime) -> EvseResult<()> {
@@ -414,7 +426,11 @@ impl OpenEvse {
         ))
     }
 
-    pub fn set_ammeter_settings(&self, scalefactor: i32, offset: i32) -> EvseResult<()> {
+    pub fn set_ammeter_settings(
+        &self,
+        scalefactor: i32,
+        offset: i32,
+    ) -> EvseResult<()> {
         self.request(&["SA", &scalefactor.to_string(), &offset.to_string()])?;
         Ok(())
     }
@@ -427,7 +443,11 @@ impl OpenEvse {
         ))
     }
 
-    pub fn set_voltmeter_settings(&self, scalefactor: i32, offset: i32) -> EvseResult<()> {
+    pub fn set_voltmeter_settings(
+        &self,
+        scalefactor: i32,
+        offset: i32,
+    ) -> EvseResult<()> {
         self.request(&["SM", &scalefactor.to_string(), &offset.to_string()])?;
         Ok(())
     }
@@ -472,17 +492,22 @@ impl OpenEvse {
         let data = self.request(&["GV"])?;
         let firmware = data
             .get(0)
-            .ok_or_else(|| EvseError::ParseError("missing firmware version".into()))?
+            .ok_or_else(|| {
+                EvseError::ParseError("missing firmware version".into())
+            })?
             .clone();
         let protocol = data
             .get(1)
-            .ok_or_else(|| EvseError::ParseError("missing protocol version".into()))?
+            .ok_or_else(|| {
+                EvseError::ParseError("missing protocol version".into())
+            })?
             .clone();
         Ok((firmware, protocol))
     }
 
     fn request(&self, args: &[&str]) -> EvseResult<Vec<String>> {
-        let url = format!("{}/r?json=1&rapi=%24{}", self.base_url, args.join("+"));
+        let url =
+            format!("{}/r?json=1&rapi=%24{}", self.base_url, args.join("+"));
 
         let mut req = self.http.get(&url);
         if let Some((user, pass)) = &self.credentials {
@@ -515,36 +540,61 @@ impl OpenEvse {
         data.get(index)
             .ok_or_else(|| EvseError::ParseError(format!("missing {field}")))?
             .parse()
-            .map_err(|_| EvseError::ParseError(format!("invalid {field}: {data:?}")))
+            .map_err(|_| {
+                EvseError::ParseError(format!("invalid {field}: {data:?}"))
+            })
     }
 
-    fn parse_u32(data: &[String], index: usize, field: &str) -> EvseResult<u32> {
+    fn parse_u32(
+        data: &[String],
+        index: usize,
+        field: &str,
+    ) -> EvseResult<u32> {
         data.get(index)
             .ok_or_else(|| EvseError::ParseError(format!("missing {field}")))?
             .parse()
-            .map_err(|_| EvseError::ParseError(format!("invalid {field}: {data:?}")))
+            .map_err(|_| {
+                EvseError::ParseError(format!("invalid {field}: {data:?}"))
+            })
     }
 
-    fn parse_u32_hex(data: &[String], index: usize, field: &str) -> EvseResult<u32> {
+    fn parse_u32_hex(
+        data: &[String],
+        index: usize,
+        field: &str,
+    ) -> EvseResult<u32> {
         u32::from_str_radix(
-            data.get(index)
-                .ok_or_else(|| EvseError::ParseError(format!("missing {field}: {data:?}")))?,
+            data.get(index).ok_or_else(|| {
+                EvseError::ParseError(format!("missing {field}: {data:?}"))
+            })?,
             16,
         )
         .map_err(|_| EvseError::ParseError(format!("invalid {field}")))
     }
 
-    fn parse_i32(data: &[String], index: usize, field: &str) -> EvseResult<i32> {
+    fn parse_i32(
+        data: &[String],
+        index: usize,
+        field: &str,
+    ) -> EvseResult<i32> {
         data.get(index)
             .ok_or_else(|| EvseError::ParseError(format!("missing {field}")))?
             .parse()
-            .map_err(|_| EvseError::ParseError(format!("invalid {field}: {data:?}")))
+            .map_err(|_| {
+                EvseError::ParseError(format!("invalid {field}: {data:?}"))
+            })
     }
 
-    fn parse_f64(data: &[String], index: usize, field: &str) -> EvseResult<f64> {
+    fn parse_f64(
+        data: &[String],
+        index: usize,
+        field: &str,
+    ) -> EvseResult<f64> {
         data.get(index)
             .ok_or_else(|| EvseError::ParseError(format!("missing {field}")))?
             .parse()
-            .map_err(|_| EvseError::ParseError(format!("invalid {field}: {data:?}")))
+            .map_err(|_| {
+                EvseError::ParseError(format!("invalid {field}: {data:?}"))
+            })
     }
 }

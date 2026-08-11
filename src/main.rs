@@ -7,17 +7,20 @@ use std::{
 
 use anyhow::Result;
 use jiff::Zoned;
-use log::{debug, error, info, trace, warn};
+use log::{error, info, trace, warn};
 use solaredge_modbus::{MeterClient, SlotNumber};
 use thiserror::Error;
 
 use crate::{
-    NrgyError::ModbusError,
+    NrgyError::{ModbusError, OpenEvseError},
     config::SolarEdgeModbusConfig,
     open_evse::{EvseError, OpenEvse},
     poll_thread::PollThread,
     solar_edge::{SolarEdge, SolarEdgeError},
-    tesla::{DEFAULT_POLL_INTERVAL, TeslaError, TeslaVehicle, VERY_SLOW_POLL_INTERVAL},
+    tesla::{
+        DEFAULT_POLL_INTERVAL, TeslaError, TeslaVehicle,
+        VERY_SLOW_POLL_INTERVAL,
+    },
 };
 
 mod config;
@@ -33,7 +36,12 @@ const MIN_CHARGE_AMPS: u8 = 1;
 const MAX_CHARGE_AMPS: u8 = 48;
 const URGENT_CHARGE_THRESHOLD: u8 = 30;
 const SHOULD_CHARGE_THRESHOLD: u8 = 50;
-const MIN_BATTERY_SOC: u8 = 90;
+/// House battery SoC range mapped to the battery-based charge cap: at or below this, cap is 0.
+const BATTERY_CAP_MIN_SOC: u8 = 50;
+/// At or above this house battery SoC, the battery-based cap is fully open (MAX_CHARGE_AMPS).
+const BATTERY_CAP_MAX_SOC: u8 = 98;
+/// Nominal grid line-to-line voltage, substituted when the grid meter reads ~0V (grid down).
+const DEFAULT_GRID_VOLTAGE: f64 = 245.0;
 
 #[derive(Error, Debug)]
 enum NrgyError {
@@ -53,7 +61,7 @@ type NrgyResult<T> = std::result::Result<T, NrgyError>;
 
 fn main() -> Result<()> {
     env_logger::builder()
-        .filter_level(log::LevelFilter::Debug)
+        .filter_level(log::LevelFilter::Trace)
         .filter_module("ureq", log::LevelFilter::Warn)
         .filter_module("rustls", log::LevelFilter::Warn)
         .format(|buf, record| {
@@ -69,22 +77,9 @@ fn main() -> Result<()> {
 
     let config = config::load().expect("Failed to load config");
     let vehicle = TeslaVehicle::new(config.tesla, config.photon.clone())?;
-    let mut open_evse = OpenEvse::new(config.open_evse);
+    let mut open_evse = OpenEvse::new(config.open_evse.clone());
     let solar_edge = Arc::new(Mutex::new(SolarEdge::new(config.solar_edge)));
-    let mut solar_meter = MeterClient::new(
-        &config.solaredge_modbus.host,
-        config.solaredge_modbus.port,
-        config.solaredge_modbus.device_id,
-        match config.solaredge_modbus.slot {
-            1 => SlotNumber::One,
-            2 => SlotNumber::Two,
-            3 => SlotNumber::Three,
-            _ => panic!(
-                "Invalid SolarEdge modbus meter slot {}",
-                config.solaredge_modbus.slot
-            ),
-        },
-    )?;
+    let mut solar_meter = create_modbus_client(&config.solaredge_modbus)?;
 
     if std::env::args().any(|a| a == "--auth") {
         vehicle.authenticate()?;
@@ -111,29 +106,22 @@ fn main() -> Result<()> {
             }
             Err(ModbusError(e)) => {
                 error!("Modbus error {e}, restarting Modbus client");
-                solar_meter = create_modbus_client(&config.solaredge_modbus)?;
+                match create_modbus_client(&config.solaredge_modbus) {
+                    Ok(client) => solar_meter = client,
+                    Err(e) => error!("Modbus restart failed {e}"),
+                }
+            }
+            Err(OpenEvseError(e)) => {
+                error!("EVSE error {e}, restarting OpenEVSE client");
+                open_evse = OpenEvse::new(config.open_evse.clone());
             }
             Err(e) => {
-                error!("Error {e}")
+                error!("----------> Unhandled Error {e} <-------------")
             }
         }
 
         sleep(Duration::from_secs(poll_interval));
     }
-}
-
-fn create_modbus_client(config: &SolarEdgeModbusConfig) -> NrgyResult<MeterClient> {
-    Ok(MeterClient::new(
-        &config.host,
-        config.port,
-        config.device_id,
-        match config.slot {
-            1 => SlotNumber::One,
-            2 => SlotNumber::Two,
-            3 => SlotNumber::Three,
-            _ => panic!("Invalid SolarEdge modbus meter slot {}", config.slot),
-        },
-    )?)
 }
 
 fn poll(
@@ -156,52 +144,62 @@ fn poll(
         vehicle_thread.set_interval(VERY_SLOW_POLL_INTERVAL);
     }
 
-    if vehicle.is_full() {
+    let (charging_amps, _voltage) = open_evse.charging_current_and_voltage()?;
+    if vehicle.is_full() && charging_amps == 0.0 {
         vehicle_thread.set_interval(VERY_SLOW_POLL_INTERVAL);
         info!("Vehicle is full");
         return Ok(());
     }
+    let charging_amps = charging_amps.min(MAX_CHARGE_AMPS as f64);
 
     let soc = vehicle.battery_soc();
-    let (charging_amps, _) = open_evse.charging_current_and_voltage()?;
     let (grid_export, voltage) = solar_meter.grid_power_and_voltage()?;
-    let charging = charging_amps > 0.0;
-    debug!("Vehicle SoC {soc} Charging {charging_amps:.1} Grid {grid_export:.1}");
+    let (grid_export, voltage) = if voltage.abs() < 1.0 {
+        warn!(
+            "Grid voltage reads {voltage:.1}V; grid appears to be down. \
+             Assuming abundant export and defaulting voltage to {DEFAULT_GRID_VOLTAGE}V."
+        );
+        (1.1 * HIGH_THRESHOLD, DEFAULT_GRID_VOLTAGE)
+    } else {
+        (grid_export, voltage)
+    };
+
+    let house_soc = solar_edge.lock().unwrap().power_flow.battery_soc;
+    let house_soc = house_soc.unwrap_or(0);
+
+    let now = Zoned::now();
+    let might_use_peak = house_soc < 30
+        || (house_soc < 60 && (now.hour() > 12 || now.hour() < 22));
+    info!(
+        "Vehicle: {soc} House: {house_soc} Charging: {charging_amps:.1} Grid: {grid_export:.1} {}",
+        if might_use_peak { "Might peak" } else { "" }
+    );
 
     let charge_amps = if soc < URGENT_CHARGE_THRESHOLD {
-        if !charging {
-            warn!("SoC {soc} below {URGENT_CHARGE_THRESHOLD}.  Urgently need to charge.")
-        };
+        warn!(
+            "SoC {soc} below {URGENT_CHARGE_THRESHOLD}.  Urgently need to charge."
+        );
         MAX_CHARGE_AMPS
-    } else if soc < SHOULD_CHARGE_THRESHOLD && soc >= 60 {
-        let now = Zoned::now();
-        if now.hour() < 18 || now.hour() >= 22 {
-            if !charging {
-                info!("SoC {soc} below {SHOULD_CHARGE_THRESHOLD}.  Should charge.");
-            }
-            MAX_CHARGE_AMPS
-        } else {
-            0
-        }
+    } else if soc < SHOULD_CHARGE_THRESHOLD && !might_use_peak {
+        info!("SoC {soc} below {SHOULD_CHARGE_THRESHOLD}.  Should charge.");
+        MAX_CHARGE_AMPS
     } else {
-        let solar_edge = solar_edge.lock().unwrap();
-        let soc = solar_edge.power_flow.battery_soc.unwrap_or(0);
-        if soc < MIN_BATTERY_SOC {
-            debug!("House battery {soc}");
-            0
-        } else {
-            let excess_amps = excess_amps(charging_amps, grid_export, voltage)?;
-            if excess_amps > 0 {
-                info!("Enabling charging with {excess_amps}")
-            }
-            excess_amps
-        }
+        let battery_cap = battery_charge_cap(house_soc);
+        let grid_cap = excess_amps(charging_amps, grid_export, voltage)?;
+        let charge_amps = battery_cap.min(grid_cap);
+        info!(
+            "House cap {battery_cap}A. Grid cap {grid_cap}A. Charging at {charge_amps}A."
+        );
+        charge_amps
     };
 
     if charge_amps >= MIN_CHARGE_AMPS {
+        if charging_amps == 0.0 {
+            trace!("Starting charging");
+            vehicle.charge_start()?;
+        }
         trace!("Setting charging amps to {charge_amps} using Tesla");
         vehicle.set_charging_amps(charge_amps)?;
-        vehicle.charge_start()?;
     } else if charging_amps > 0.0 {
         trace!("Excess is {charge_amps}, stop charging.");
         vehicle.charge_stop()?;
@@ -212,17 +210,38 @@ fn poll(
 const HIGH_THRESHOLD: f64 = 1000.0;
 const LOW_THRESHOLD: f64 = 500.0;
 
-fn excess_amps(charging_amps: f64, grid_export: f64, voltage: f64) -> NrgyResult<u8> {
+/// Charge cap driven by house battery SoC alone: 0 at/below `BATTERY_CAP_MIN_SOC`, ramping
+/// linearly up to `MAX_CHARGE_AMPS` at/above `BATTERY_CAP_MAX_SOC`. This is the only cap that
+/// still applies once the grid is down and `excess_amps` can no longer see a real signal.
+fn battery_charge_cap(soc: u8) -> u8 {
+    if soc <= BATTERY_CAP_MIN_SOC {
+        0
+    } else if soc >= BATTERY_CAP_MAX_SOC {
+        MAX_CHARGE_AMPS
+    } else {
+        const RANGE: u32 = (BATTERY_CAP_MAX_SOC - BATTERY_CAP_MIN_SOC) as u32;
+        let progress = (soc - BATTERY_CAP_MIN_SOC) as u32;
+        ((progress * MAX_CHARGE_AMPS as u32) / RANGE) as u8
+    }
+}
+
+fn excess_amps(
+    charging_amps: f64,
+    grid_export: f64,
+    voltage: f64,
+) -> NrgyResult<u8> {
     let car_power = charging_amps * voltage;
 
     if grid_export < LOW_THRESHOLD {
         let delta_watts = LOW_THRESHOLD - grid_export + 500.0;
-        let new_watts = car_power - delta_watts;
+        let new_watts = (car_power - delta_watts).max(0.0);
         let new_amps = (new_watts / voltage).floor() as u8;
-        info!(
-            "{grid_export:.0} < {LOW_THRESHOLD}, reducing from {car_power:.0}W \
+        if charging_amps as u8 != new_amps {
+            info!(
+                "{grid_export:.0} < {LOW_THRESHOLD}, reducing from {car_power:.0}W \
              ({charging_amps:.1}A) to {new_watts:.0}W ({new_amps}A)."
-        );
+            );
+        }
         return Ok(new_amps);
     } else if grid_export < HIGH_THRESHOLD {
         info!(
@@ -232,8 +251,9 @@ fn excess_amps(charging_amps: f64, grid_export: f64, voltage: f64) -> NrgyResult
     } else {
         let excess_power = grid_export + car_power - LOW_THRESHOLD;
         let excess_amps = excess_power / voltage;
-        let new_amps =
-            ((charging_amps + (excess_amps - charging_amps) / 3.0) as u8).clamp(0, MAX_CHARGE_AMPS);
+        let new_amps = ((charging_amps + (excess_amps - charging_amps) / 1.5)
+            as u8)
+            .clamp(0, MAX_CHARGE_AMPS);
 
         info!(
             "Excess power {excess_power:.0}W ({excess_amps:.1}A). Adjust from \
@@ -242,4 +262,20 @@ fn excess_amps(charging_amps: f64, grid_export: f64, voltage: f64) -> NrgyResult
 
         Ok(new_amps)
     }
+}
+
+fn create_modbus_client(
+    config: &SolarEdgeModbusConfig,
+) -> NrgyResult<MeterClient> {
+    Ok(MeterClient::new(
+        &config.host,
+        config.port,
+        config.device_id,
+        match config.slot {
+            1 => SlotNumber::One,
+            2 => SlotNumber::Two,
+            3 => SlotNumber::Three,
+            _ => panic!("Invalid SolarEdge modbus meter slot {}", config.slot),
+        },
+    )?)
 }

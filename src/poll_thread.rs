@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use log::error;
+use log::trace;
 
 use crate::NrgyResult;
 
@@ -16,7 +16,7 @@ use crate::NrgyResult;
 pub trait Pollable: Send + Sync + 'static {
     fn name(&self) -> &'static str;
     fn init(&self) -> NrgyResult<()>;
-    fn poll(&self) -> NrgyResult<()>;
+    fn poll(&self);
     fn default_interval(&self) -> Duration;
 }
 
@@ -25,7 +25,7 @@ pub trait Pollable: Send + Sync + 'static {
 pub trait PollableMut: Send + 'static {
     fn name(&self) -> &'static str;
     fn init(&mut self) -> NrgyResult<()>;
-    fn poll(&mut self) -> NrgyResult<()>;
+    fn poll(&mut self);
     fn default_interval(&self) -> Duration;
 }
 
@@ -36,7 +36,7 @@ impl<T: PollableMut + Send> Pollable for Mutex<T> {
     fn init(&self) -> NrgyResult<()> {
         self.lock().unwrap().init()
     }
-    fn poll(&self) -> NrgyResult<()> {
+    fn poll(&self) {
         self.lock().unwrap().poll()
     }
     fn default_interval(&self) -> Duration {
@@ -46,7 +46,7 @@ impl<T: PollableMut + Send> Pollable for Mutex<T> {
 
 pub struct PollThread {
     poll_interval_nanos: Arc<AtomicU64>,
-    _handle: JoinHandle<()>,
+    handle: JoinHandle<()>,
 }
 
 impl PollThread {
@@ -54,19 +54,27 @@ impl PollThread {
         let (default_interval, name) = (task.default_interval(), task.name());
         task.init()?;
 
-        let poll_interval_nanos = Arc::new(AtomicU64::new(default_interval.as_nanos() as u64));
+        let poll_interval_nanos =
+            Arc::new(AtomicU64::new(default_interval.as_nanos() as u64));
         let thread_task = task.clone();
         let thread_interval = poll_interval_nanos.clone();
 
-        let _handle = thread::spawn(move || {
+        let handle = thread::spawn(move || {
+            let interval = || thread_interval.load(Ordering::Relaxed) as u64;
+
             let mut last = Instant::now();
-            loop {
-                let nanos = thread_interval.load(Ordering::Relaxed);
-                thread::sleep(Duration::from_secs(10).min(Duration::from_nanos(nanos)));
-                if last.elapsed().as_nanos() >= nanos as u128 {
-                    if let Err(e) = thread_task.poll() {
-                        error!("Poll {name} error: {e}");
-                    }
+            while interval() > 0 {
+                let elapsed = || last.elapsed().as_nanos() as u64;
+
+                let to_wait = interval().saturating_sub(elapsed());
+                if to_wait > 0 {
+                    thread::park_timeout(Duration::from_nanos(to_wait));
+                }
+
+                let nanos = interval();
+                if nanos > 0 && elapsed() >= nanos {
+                    trace!("Polling {name}");
+                    thread_task.poll();
                     last = Instant::now();
                 }
             }
@@ -74,12 +82,22 @@ impl PollThread {
 
         Ok(Self {
             poll_interval_nanos,
-            _handle,
+            handle,
         })
     }
 
     pub fn set_interval(&self, interval: Duration) {
-        self.poll_interval_nanos
-            .store(interval.as_nanos() as u64, Ordering::Relaxed);
+        let nanos = interval.as_nanos() as u64;
+        self.poll_interval_nanos.swap(nanos, Ordering::Relaxed);
+        // Unpark the thread only if the interval changed.
+        if nanos != interval.as_nanos() as u64 {
+            self.handle.thread().unpark();
+        }
+    }
+}
+
+impl Drop for PollThread {
+    fn drop(&mut self) {
+        self.set_interval(Duration::from_nanos(0));
     }
 }
