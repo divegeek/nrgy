@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use jiff::civil::DateTime;
 use log::trace;
@@ -5,6 +7,10 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::config::OpenEvseConfig;
+
+/// Local network device; a healthy response is near-instant, so fail fast rather than let a
+/// stuck request block the single-threaded main poll loop indefinitely.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Error, Debug)]
 pub enum EvseError {
@@ -134,7 +140,10 @@ impl OpenEvse {
         OpenEvse {
             base_url: format!("http://{}", config.hostname),
             credentials: config.username.zip(config.password),
-            http: ureq::agent(),
+            http: ureq::Agent::config_builder()
+                .timeout_global(Some(HTTP_TIMEOUT))
+                .build()
+                .new_agent(),
             state: EvseState::default(),
             flags: EvseFlags::default(),
             temperature: Temperature::default(),

@@ -1,13 +1,19 @@
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use log::{debug, warn};
 use prost::Message;
 
+use super::TeslaError;
 use super::TeslaResult;
 use super::proto::universal_message::RoutableMessage;
+
+/// Bounds the reader thread's blocking read so a half-open connection (no FIN/RST, but no more
+/// data) can't leave the thread parked in `read_exact` forever. A timed-out read is not itself
+/// treated as a failure; it just lets the loop keep checking (see the `recv_raw` call site).
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct BleBridge {
     write_stream: TcpStream,
@@ -32,6 +38,7 @@ impl BleBridge {
         let stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(connect_timeout))?;
+        stream.set_read_timeout(Some(READ_TIMEOUT))?;
 
         let mut read_stream = stream.try_clone()?;
         let write_stream = stream;
@@ -40,6 +47,16 @@ impl BleBridge {
             loop {
                 match recv_raw(&mut read_stream) {
                     Ok(msg) => on_message(Some(msg)),
+                    Err(TeslaError::IoError(ref e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        // Just a read timeout; the connection is still alive as far as we know.
+                        continue;
+                    }
                     Err(_) => {
                         on_message(None);
                         break;
@@ -75,6 +92,14 @@ impl BleBridge {
     pub fn set_failed(&mut self) {
         warn!("TCP connection failed");
         self.failed = true;
+    }
+}
+
+impl Drop for BleBridge {
+    /// Shut down the socket so the reader thread's blocked/looping read unblocks with an error
+    /// and exits, rather than leaking a thread parked on the old connection.
+    fn drop(&mut self) {
+        let _ = self.write_stream.shutdown(Shutdown::Both);
     }
 }
 

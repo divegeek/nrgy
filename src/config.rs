@@ -1,3 +1,4 @@
+use log::info;
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
@@ -50,6 +51,7 @@ pub struct OpenEvseConfig {
 
 pub fn load() -> Result<Config, Box<dyn std::error::Error>> {
     let path = config_path();
+    info!("Reading config from {path:?}");
     let text = fs::read_to_string(&path)
         .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
     let config = toml::from_str(&text)?;

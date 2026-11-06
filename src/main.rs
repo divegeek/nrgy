@@ -1,5 +1,5 @@
 use std::{
-    io::Write as _,
+    fs::OpenOptions,
     sync::{Arc, Mutex},
     thread::sleep,
     time::Duration,
@@ -10,6 +10,14 @@ use jiff::Zoned;
 use log::{error, info, trace, warn};
 use solaredge_modbus::{MeterClient, SlotNumber};
 use thiserror::Error;
+use tracing_subscriber::{
+    Layer,
+    filter::{LevelFilter, Targets},
+    fmt,
+    fmt::{format::Writer, time::FormatTime},
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+};
 
 use crate::{
     NrgyError::{ModbusError, OpenEvseError},
@@ -32,16 +40,35 @@ mod tesla;
 mod units;
 
 const NORMAL_POLL_INTERVAL: u64 = 10;
+
+//
+// -- Car charging constants --
+//
+
 const MIN_CHARGE_AMPS: u8 = 1;
 const MAX_CHARGE_AMPS: u8 = 48;
-const URGENT_CHARGE_THRESHOLD: u8 = 30;
-const SHOULD_CHARGE_THRESHOLD: u8 = 50;
+const URGENT_CHARGE_THRESHOLD: u8 = 20;
+const SHOULD_CHARGE_THRESHOLD: u8 = 30;
+
+//
+// -- House battery constants
+//
+
 /// House battery SoC range mapped to the battery-based charge cap: at or below this, cap is 0.
-const BATTERY_CAP_MIN_SOC: u8 = 50;
+const BATTERY_CAP_MIN_SOC: u8 = 90;
 /// At or above this house battery SoC, the battery-based cap is fully open (MAX_CHARGE_AMPS).
 const BATTERY_CAP_MAX_SOC: u8 = 98;
+
+//
+// -- Grid constants
+//
+
 /// Nominal grid line-to-line voltage, substituted when the grid meter reads ~0V (grid down).
 const DEFAULT_GRID_VOLTAGE: f64 = 245.0;
+/// Grid output high threshold.  If grid output is above this, add loads.
+const HIGH_GRID_THRESHOLD: f64 = 600.0;
+/// Grid output low threshold.  If grid output is below this, shed loads.
+const LOW_GRID_THRESHOLD: f64 = 150.0;
 
 #[derive(Error, Debug)]
 enum NrgyError {
@@ -60,20 +87,7 @@ enum NrgyError {
 type NrgyResult<T> = std::result::Result<T, NrgyError>;
 
 fn main() -> Result<()> {
-    env_logger::builder()
-        .filter_level(log::LevelFilter::Trace)
-        .filter_module("ureq", log::LevelFilter::Warn)
-        .filter_module("rustls", log::LevelFilter::Warn)
-        .format(|buf, record| {
-            writeln!(
-                buf,
-                "{} [{}] - {}",
-                Zoned::now().strftime("%D %l:%M:%S.%3f %p %Z"),
-                record.level(),
-                record.args()
-            )
-        })
-        .init();
+    init_logging()?;
 
     let config = config::load().expect("Failed to load config");
     let vehicle = TeslaVehicle::new(config.tesla, config.photon.clone())?;
@@ -124,6 +138,46 @@ fn main() -> Result<()> {
     }
 }
 
+struct LocalTimer;
+
+impl FormatTime for LocalTimer {
+    fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
+        write!(w, "{}", Zoned::now().strftime("%Y-%m-%d %H:%M:%S%.3f %Z"))
+    }
+}
+
+fn init_logging() -> Result<()> {
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("nrgy.log")?;
+
+    let filter = |default: LevelFilter| {
+        Targets::new()
+            .with_target("ureq", LevelFilter::INFO)
+            .with_target("rustls", LevelFilter::INFO)
+            .with_default(default)
+    };
+
+    let stdout_layer = fmt::layer()
+        .with_timer(LocalTimer)
+        .with_writer(std::io::stdout)
+        .with_filter(filter(LevelFilter::INFO));
+
+    let file_layer = fmt::layer()
+        .with_timer(LocalTimer)
+        .with_ansi(false)
+        .with_writer(Arc::new(log_file))
+        .with_filter(filter(LevelFilter::TRACE));
+
+    tracing_subscriber::registry()
+        .with(stdout_layer)
+        .with(file_layer)
+        .init();
+
+    Ok(())
+}
+
 fn poll(
     vehicle: &Arc<TeslaVehicle>,
     vehicle_thread: &PollThread,
@@ -159,7 +213,7 @@ fn poll(
             "Grid voltage reads {voltage:.1}V; grid appears to be down. \
              Assuming abundant export and defaulting voltage to {DEFAULT_GRID_VOLTAGE}V."
         );
-        (1.1 * HIGH_THRESHOLD, DEFAULT_GRID_VOLTAGE)
+        (1.1 * HIGH_GRID_THRESHOLD, DEFAULT_GRID_VOLTAGE)
     } else {
         (grid_export, voltage)
     };
@@ -194,11 +248,11 @@ fn poll(
     };
 
     if charge_amps >= MIN_CHARGE_AMPS {
-        if charging_amps == 0.0 {
+        if charging_amps < 2.0 {
             trace!("Starting charging");
             vehicle.charge_start()?;
         }
-        trace!("Setting charging amps to {charge_amps} using Tesla");
+        trace!("Setting charging amps to {charge_amps}");
         vehicle.set_charging_amps(charge_amps)?;
     } else if charging_amps > 0.0 {
         trace!("Excess is {charge_amps}, stop charging.");
@@ -206,9 +260,6 @@ fn poll(
     }
     Ok(())
 }
-
-const HIGH_THRESHOLD: f64 = 1000.0;
-const LOW_THRESHOLD: f64 = 500.0;
 
 /// Charge cap driven by house battery SoC alone: 0 at/below `BATTERY_CAP_MIN_SOC`, ramping
 /// linearly up to `MAX_CHARGE_AMPS` at/above `BATTERY_CAP_MAX_SOC`. This is the only cap that
@@ -232,26 +283,27 @@ fn excess_amps(
 ) -> NrgyResult<u8> {
     let car_power = charging_amps * voltage;
 
-    if grid_export < LOW_THRESHOLD {
-        let delta_watts = LOW_THRESHOLD - grid_export + 500.0;
+    if grid_export < LOW_GRID_THRESHOLD {
+        let delta_watts = LOW_GRID_THRESHOLD - grid_export + 500.0;
         let new_watts = (car_power - delta_watts).max(0.0);
         let new_amps = (new_watts / voltage).floor() as u8;
         if charging_amps as u8 != new_amps {
             info!(
-                "{grid_export:.0} < {LOW_THRESHOLD}, reducing from {car_power:.0}W \
-             ({charging_amps:.1}A) to {new_watts:.0}W ({new_amps}A)."
+                "{grid_export:.0} < {LOW_GRID_THRESHOLD}, reducing from {car_power:.0}W \
+                 ({charging_amps:.1}A) to {new_watts:.0}W ({new_amps}A)."
             );
         }
         return Ok(new_amps);
-    } else if grid_export < HIGH_THRESHOLD {
+    } else if grid_export < HIGH_GRID_THRESHOLD {
         info!(
-            "{LOW_THRESHOLD:.0}W <= {grid_export:.0}W <= {HIGH_THRESHOLD:.0}, staying at {charging_amps:.0}"
+            "{LOW_GRID_THRESHOLD:.0}W <= {grid_export:.0}W <= {HIGH_GRID_THRESHOLD:.0}, staying \
+             at {charging_amps:.0}"
         );
         return Ok(charging_amps as u8);
     } else {
-        let excess_power = grid_export + car_power - LOW_THRESHOLD;
+        let excess_power = grid_export + car_power - LOW_GRID_THRESHOLD;
         let excess_amps = excess_power / voltage;
-        let new_amps = ((charging_amps + (excess_amps - charging_amps) / 1.5)
+        let new_amps = ((charging_amps + (excess_amps - charging_amps) / 1.75)
             as u8)
             .clamp(0, MAX_CHARGE_AMPS);
 

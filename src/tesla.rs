@@ -564,7 +564,7 @@ impl TeslaVehicle {
             }
         }
 
-        let (_guard, timed_out) = self
+        let (mut guard, timed_out) = self
             .ble
             .changed
             .wait_timeout_while(state, timeout, |s| {
@@ -576,7 +576,7 @@ impl TeslaVehicle {
             })
             .unwrap();
         if timed_out.timed_out() {
-            self.ble.state.lock().unwrap().bridge = None;
+            guard.bridge = None;
             return Err(TeslaError::IoError(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "BLE session establishment timed out",
@@ -1203,6 +1203,7 @@ fn set_up_cloud_state(
                     .disable_verification(true)
                     .build(),
             )
+            .timeout_global(Some(Duration::from_secs(30)))
             .build()
             .new_agent(),
         signer,

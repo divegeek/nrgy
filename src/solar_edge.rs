@@ -16,6 +16,13 @@ pub enum SolarEdgeError {
 
 pub type SolarEdgeResult<T> = std::result::Result<T, SolarEdgeError>;
 
+fn new_http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build()
+        .new_agent()
+}
+
 #[expect(unused)]
 #[derive(Debug, Default)]
 pub struct PowerFlow {
@@ -52,7 +59,7 @@ impl PollableMut for SolarEdge {
             .or_else(|e| {
                 error!("Error {e} getting SolarEdge data.");
                 // Reset the agent and try again.
-                self.http = ureq::agent();
+                self.http = new_http_agent();
                 self.power_flow()
             })
             .unwrap_or_else(|e| {
@@ -70,7 +77,7 @@ impl SolarEdge {
     pub fn new(config: SolarEdgeConfig) -> Self {
         SolarEdge {
             config,
-            http: ureq::agent(),
+            http: new_http_agent(),
             power_flow: PowerFlow::default(),
         }
     }
