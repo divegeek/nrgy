@@ -1,9 +1,4 @@
-use std::{
-    fs::OpenOptions,
-    sync::{Arc, Mutex},
-    thread::sleep,
-    time::Duration,
-};
+use std::{fs::OpenOptions, sync::Arc, thread::sleep, time::Duration};
 
 use anyhow::Result;
 use jiff::Zoned;
@@ -24,7 +19,6 @@ use crate::{
     config::SolarEdgeModbusConfig,
     open_evse::{EvseError, OpenEvse},
     poll_thread::PollThread,
-    solar_edge::{SolarEdge, SolarEdgeError},
     tesla::{
         DEFAULT_POLL_INTERVAL, TeslaError, TeslaVehicle,
         VERY_SLOW_POLL_INTERVAL,
@@ -35,7 +29,6 @@ mod config;
 mod open_evse;
 mod poll_thread;
 mod rmp;
-mod solar_edge;
 mod tesla;
 mod units;
 
@@ -51,31 +44,20 @@ const URGENT_CHARGE_THRESHOLD: u8 = 20;
 const SHOULD_CHARGE_THRESHOLD: u8 = 30;
 
 //
-// -- House battery constants
-//
-
-/// House battery SoC range mapped to the battery-based charge cap: at or below this, cap is 0.
-const BATTERY_CAP_MIN_SOC: u8 = 90;
-/// At or above this house battery SoC, the battery-based cap is fully open (MAX_CHARGE_AMPS).
-const BATTERY_CAP_MAX_SOC: u8 = 98;
-
-//
 // -- Grid constants
 //
 
 /// Nominal grid line-to-line voltage, substituted when the grid meter reads ~0V (grid down).
 const DEFAULT_GRID_VOLTAGE: f64 = 245.0;
 /// Grid output high threshold.  If grid output is above this, add loads.
-const HIGH_GRID_THRESHOLD: f64 = 600.0;
+const HIGH_GRID_THRESHOLD: f64 = 1000.0;
 /// Grid output low threshold.  If grid output is below this, shed loads.
-const LOW_GRID_THRESHOLD: f64 = 150.0;
+const LOW_GRID_THRESHOLD: f64 = 500.0;
 
 #[derive(Error, Debug)]
 enum NrgyError {
     #[error("Tesla error: {0}")]
     TeslaError(#[from] TeslaError),
-    #[error("SolarEdge error: {0}")]
-    SolarEdgeError(#[from] SolarEdgeError),
     #[error("Time error: {0}")]
     TimeError(#[from] jiff::Error),
     #[error("OpenEVSE error: {0}")]
@@ -92,7 +74,6 @@ fn main() -> Result<()> {
     let config = config::load().expect("Failed to load config");
     let vehicle = TeslaVehicle::new(config.tesla, config.photon.clone())?;
     let mut open_evse = OpenEvse::new(config.open_evse.clone());
-    let solar_edge = Arc::new(Mutex::new(SolarEdge::new(config.solar_edge)));
     let mut solar_meter = create_modbus_client(&config.solaredge_modbus)?;
 
     if std::env::args().any(|a| a == "--auth") {
@@ -101,19 +82,13 @@ fn main() -> Result<()> {
     }
 
     let vehicle_thread = PollThread::start(vehicle.clone())?;
-    let _solar_thread = PollThread::start(solar_edge.clone())?;
 
     let poll_interval = NORMAL_POLL_INTERVAL;
     loop {
         vehicle.ensure_ble_bridge();
 
-        match poll(
-            &vehicle,
-            &vehicle_thread,
-            &mut open_evse,
-            &mut solar_meter,
-            &solar_edge,
-        ) {
+        match poll(&vehicle, &vehicle_thread, &mut open_evse, &mut solar_meter)
+        {
             Ok(()) => (),
             Err(NrgyError::TeslaError(TeslaError::UreqError(e))) => {
                 error!("Tesla request error {e}");
@@ -183,7 +158,6 @@ fn poll(
     vehicle_thread: &PollThread,
     open_evse: &mut OpenEvse,
     solar_meter: &mut MeterClient,
-    solar_edge: &Arc<Mutex<SolarEdge>>,
 ) -> NrgyResult<()> {
     if !open_evse.plugged_in()? {
         vehicle_thread.set_interval(VERY_SLOW_POLL_INTERVAL);
@@ -218,32 +192,18 @@ fn poll(
         (grid_export, voltage)
     };
 
-    let house_soc = solar_edge.lock().unwrap().power_flow.battery_soc;
-    let house_soc = house_soc.unwrap_or(0);
-
     let now = Zoned::now();
-    let might_use_peak = house_soc < 30
-        || (house_soc < 60 && (now.hour() > 12 || now.hour() < 22));
-    info!(
-        "Vehicle: {soc} House: {house_soc} Charging: {charging_amps:.1} Grid: {grid_export:.1} {}",
-        if might_use_peak { "Might peak" } else { "" }
-    );
-
     let charge_amps = if soc < URGENT_CHARGE_THRESHOLD {
         warn!(
             "SoC {soc} below {URGENT_CHARGE_THRESHOLD}.  Urgently need to charge."
         );
         MAX_CHARGE_AMPS
-    } else if soc < SHOULD_CHARGE_THRESHOLD && !might_use_peak {
+    } else if soc < SHOULD_CHARGE_THRESHOLD && now.hour() < 10 {
         info!("SoC {soc} below {SHOULD_CHARGE_THRESHOLD}.  Should charge.");
         MAX_CHARGE_AMPS
     } else {
-        let battery_cap = battery_charge_cap(house_soc);
-        let grid_cap = excess_amps(charging_amps, grid_export, voltage)?;
-        let charge_amps = battery_cap.min(grid_cap);
-        info!(
-            "House cap {battery_cap}A. Grid cap {grid_cap}A. Charging at {charge_amps}A."
-        );
+        let charge_amps = excess_amps(charging_amps, grid_export, voltage)?;
+        info!("Grid {grid_export:.0}, Car {soc}, Charging at {charge_amps}A.");
         charge_amps
     };
 
@@ -259,21 +219,6 @@ fn poll(
         vehicle.charge_stop()?;
     }
     Ok(())
-}
-
-/// Charge cap driven by house battery SoC alone: 0 at/below `BATTERY_CAP_MIN_SOC`, ramping
-/// linearly up to `MAX_CHARGE_AMPS` at/above `BATTERY_CAP_MAX_SOC`. This is the only cap that
-/// still applies once the grid is down and `excess_amps` can no longer see a real signal.
-fn battery_charge_cap(soc: u8) -> u8 {
-    if soc <= BATTERY_CAP_MIN_SOC {
-        0
-    } else if soc >= BATTERY_CAP_MAX_SOC {
-        MAX_CHARGE_AMPS
-    } else {
-        const RANGE: u32 = (BATTERY_CAP_MAX_SOC - BATTERY_CAP_MIN_SOC) as u32;
-        let progress = (soc - BATTERY_CAP_MIN_SOC) as u32;
-        ((progress * MAX_CHARGE_AMPS as u32) / RANGE) as u8
-    }
 }
 
 fn excess_amps(

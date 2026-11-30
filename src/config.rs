@@ -6,6 +6,7 @@ use std::path::PathBuf;
 #[derive(Deserialize)]
 pub struct Config {
     pub tesla: TeslaConfig,
+    #[expect(unused)]
     pub solar_edge: SolarEdgeConfig,
     pub open_evse: OpenEvseConfig,
     pub solaredge_modbus: SolarEdgeModbusConfig,
@@ -28,6 +29,7 @@ pub struct TeslaConfig {
     pub refresh_token: Option<String>,
 }
 
+#[expect(unused)]
 #[derive(Debug, Deserialize, Default)]
 pub struct SolarEdgeConfig {
     pub site_id: u32,
